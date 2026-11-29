@@ -18,6 +18,7 @@ import io
 import sys
 import math
 import struct
+import hashlib
 from runtime import http as requests
 from runtime import create_app, public_url, memoize, serve, cache, scope, ApiError
 import logging
@@ -388,7 +389,7 @@ class ImageProcessor:
         return img.quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
 
     @staticmethod
-    def convert_to_lvgl8(img: Image.Image) -> bytes:
+    def convert_to_lvgl8(img: Image.Image, version: int = 8) -> bytes:
         img = ImageProcessor.normalize_rgb_image(img)
         img = img.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
         w, h = img.size
@@ -402,9 +403,11 @@ class ImageProcessor:
             else:
                 palette.append((0, 0, 0))
 
-        header_word1 = 10 | (w << 10) | (h << 21)
         output = io.BytesIO()
-        output.write(struct.pack("<I", header_word1))
+        if version == 9:
+            output.write(struct.pack("<BBHHHHH", 0x19, 10, 0, w, h, w, 0))
+        else:
+            output.write(struct.pack("<I", 10 | (w << 10) | (h << 21)))
         for r, g, b in palette:
             output.write(bytes([b, g, r, 0xFF]))
         output.write(img.tobytes())
@@ -423,8 +426,8 @@ class ImageProcessor:
                 ratio = max_width / original_width; new_height = int(original_height * ratio)
                 img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
             output = io.BytesIO()
-            if output_format == "lvgl":
-                processed_bytes = ImageProcessor.convert_to_lvgl8(img)
+            if output_format in ("lvgl", "lvgl9"):
+                processed_bytes = ImageProcessor.convert_to_lvgl8(img, 9 if output_format == "lvgl9" else 8)
                 content_type = "application/octet-stream"
             elif output_format == "png":
                 img = ImageProcessor.optimize_png_image(img, quality)
@@ -891,7 +894,7 @@ def search(text=None, page=None):
             results.append({
                 'comic_id': gid_token,
                 'title': gallery.get('title'),
-                'cover_url': f"{api_url}/comic/{gid_token}/cover",
+                'cover_url': f"{api_url}/image/cover/{gid_token}/cover.jpg",
                 'pages': gallery.get('pages')
             })
         
@@ -926,7 +929,7 @@ def gallery_detail(id: str):
             'name': detail.get('title'),
             'page_count': total_pages,
             'rate': detail.get('rating'),
-            'cover': f"{api_url}/comic/{gid}_{token}/cover",
+            'cover': f"{api_url}/image/cover/{gid}_{token}/cover.jpg",
             'tags': flatten_eh_tags(detail, translate=translate_tags),
             'total_chapters': total_chapters
         }
@@ -964,7 +967,8 @@ def gallery_images(id: str, chapter: str = "1"):
             title = f"{title} - Part {chapter_num}"
 
         api_url = public_url()
-        images = [{'url': f"{api_url}/photo/{gid}_{token}/chapter/{chapter_num}/page/{i+1}.jpg"} for i in range(len(processed_images))]
+        token_hash = hashlib.sha256(json.dumps(processed_images, sort_keys=True, default=str).encode()).hexdigest()[:16]
+        images = [{'url': f"{api_url}/image/chapter/{gid}_{token}/{chapter_num}/{token_hash}/{i+1}.jpg"} for i in range(len(processed_images))]
         
         result = {
             'title': title,
@@ -987,6 +991,45 @@ def gallery_cover(id: str):
         if resp.status_code != 200: raise ApiError(502, "封面下载失败")
         return resp.content
     return serve(["cover", gid, token], load, 400)
+
+def eh_items_token(items):
+    return hashlib.sha256(json.dumps(items, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+@app.get('/image/cover/<id>/<filename>')
+def stable_cover(id: str, filename: str):
+    return gallery_cover(id)
+
+
+@app.get('/image/chapter/<id>/<int:chapter>/<content_hash>/<path:page>')
+def stable_chapter_page(id: str, chapter: int, content_hash: str, page: str):
+    gid, token = parse_id(id)
+    if not gid or not token: raise ApiError(400, "无效的 ID 格式")
+    match = re.match(r"^(\d+)", page or "")
+    if not match: raise ApiError(400, "无效页码")
+    page_num = int(match.group(1))
+    headers, url_builder, _, _ = get_request_context()
+    items = get_virtual_chapter_images_data(gid, token, chapter, tuple(headers.items()), url_builder)
+    if not items: raise ApiError(404, "页面不存在")
+    if eh_items_token(items) != content_hash: raise ApiError(404, "图片内容版本已变更，请重新获取章节列表")
+    if not 1 <= page_num <= len(items): raise ApiError(404, "页面不存在")
+    def load():
+        item = items[page_num - 1]
+        page_url = item.get("page_url")
+        if not page_url:
+            img_route = item.get("image_jpg", "")
+            if "url=" in img_route:
+                from urllib.parse import parse_qs, urlsplit
+                page_url = parse_qs(urlsplit(img_route).query).get("url", [""])[0]
+        if not page_url: raise ApiError(502, "图片地址缺失")
+        html = fetch_page_for_request(page_url, dict(headers))
+        img_src = EhParser.parse_image_page(html) if html else None
+        if not img_src: raise ApiError(502, "图片解析失败")
+        resp = requests.get(img_src, headers=dict(headers))
+        if resp.status_code != 200: raise ApiError(502, "图片下载失败")
+        return resp.content
+    return serve(["stable-page", gid, token, chapter, content_hash, page_num], load)
+
 
 @app.get('/photo/<id>/chapter/<int:chapter>/page/<path:page>')
 @app.get('/photo/<id>/chapter/<int:chapter>/<path:page>')
@@ -1037,6 +1080,7 @@ def config():
                 "detailPath": "/comic/<id>",
                 "type": "ehentai",
                 "idType": "gid_token",
+                "lvgl": True,
             },
         }
     )

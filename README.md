@@ -232,7 +232,7 @@ packageName(versionName(versionCode))/product/brand/osType/osVersionName/osVersi
 }
 ```
 
-> **说明**: 图片列表只返回基础代理 URL，腕上漫画快应用会在实际请求图片时追加 `width`、`quality`、`ifPNG`、`ifLVGL` 等参数。
+> **说明**: 图片列表只返回基础代理 URL，腕上漫画快应用会在实际请求图片时追加 `width`、`quality`、`ifPNG`、`ifLVGL`、`lvgl` 等参数（`lvgl=8/9` 选择 LVGL 头版本，默认 8）。
 
 ---
 
