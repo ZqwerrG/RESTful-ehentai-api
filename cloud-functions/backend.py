@@ -29,6 +29,7 @@ from bs4 import BeautifulSoup
 from PIL import Image
 from cachetools import cached, TTLCache
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from i18n import request_locale, tr, to_hant
 
 # ==============================================================================
 # 缓存配置
@@ -87,11 +88,8 @@ TAG_NAMESPACE_FILES = {
 }
 
 
-def is_chinese_locale(device_info: dict) -> bool:
-    language = (device_info.get('language') or '').lower()
-    region = (device_info.get('region') or '').upper()
-    accept_language = request.headers.get('Accept-Language', '').lower()
-    return language.startswith('zh') or region in ('CN', 'TW', 'HK', 'MO') or 'zh' in accept_language
+def is_chinese_locale(device_info: dict = None) -> bool:
+    return request_locale() != "en"
 
 
 def clean_tag_translation_text(text: str) -> str:
@@ -147,11 +145,12 @@ def translate_eh_category(category: str) -> str:
     return translate_eh_tag('reclass', category.replace(' ', '').lower()) or category
 
 
-def flatten_eh_tags(detail: dict, translate: bool = False) -> List[str]:
+def flatten_eh_tags(detail: dict, translate: bool = False, traditional: bool = False) -> List[str]:
     result = []
     category = detail.get('category')
     if category:
-        result.append(translate_eh_category(category) if translate else category)
+        value = translate_eh_category(category) if translate else category
+        result.append(to_hant(value) if translate and traditional else value)
 
     tags = detail.get('tags')
     if isinstance(tags, dict):
@@ -159,7 +158,8 @@ def flatten_eh_tags(detail: dict, translate: bool = False) -> List[str]:
             namespace = tag_type.lower().strip()
             if isinstance(tag_list, list):
                 for tag in tag_list:
-                    result.append(translate_eh_tag(namespace, tag) if translate else tag)
+                    value = translate_eh_tag(namespace, tag) if translate else tag
+                    result.append(to_hant(value) if translate and traditional else value)
     return result
 
 # ==============================================================================
@@ -833,13 +833,13 @@ def home():
         next_id = request.args.get('next')
         url = url_builder.build_home_url(next_id=next_id)
         result = get_gallery_list_data(url, tuple(headers.items()))
-        if not result: return jsonify({'error': '无法获取页面内容'}), 500
+        if not result: return jsonify({'error': tr("page_content")}), 500
         for gallery in result.get('galleries', []):
             gid_token = f"{gallery.get('gid')}_{gallery.get('token')}"
             gallery['cover_url'] = f"/comic/{gid_token}/cover"
             gallery['thumbnail_proxy'] = f"/comic/{gid_token}/cover"
         return jsonify({'success': True, **result})
-    except Exception as e: logging.error(f"路由 / 出错: {e}"); return jsonify({'error': f'服务器错误: {str(e)}'}), 500
+    except Exception as e: logging.error(f"路由 / 出错: {e}"); return jsonify({'error': tr("server_error", detail=str(e))}), 500
 
 @app.route('/search')
 @app.route('/search/<path:text>')
@@ -854,34 +854,34 @@ def search(text=None, page=None):
         keyword = decode_search_value(search_keyword)
         print(f"原始值: {search_keyword}, 解码后: {keyword}")
         
-        if not keyword: return jsonify({'error': '缺少搜索关键词参数 q'}), 400
+        if not keyword: return jsonify({'error': tr("missing_keyword")}), 400
         
         cache_key = f"search_{url_builder.domain}_{scope()}_{keyword}"
-        if page < 1 or page > 1000: raise ApiError(400,"无效页码")
+        if page < 1 or page > 1000: raise ApiError(400,tr("invalid_page"))
         next_id = None
         
         if page > 1:
             next_id = pagination_cache.get(f"{cache_key}_{page - 1}")
             if not next_id:
-                if page > 5: raise ApiError(409,"分页游标已过期，请从第一页重新搜索")
+                if page > 5: raise ApiError(409,tr("cursor_expired"))
                 for p in range(1, page):
                     prev_next_id = pagination_cache.get(f"{cache_key}_{p - 1}") if p > 1 else None
                     temp_url = url_builder.build_search_url(keyword=keyword, next_id=prev_next_id)
                     temp_result = get_gallery_list_data(temp_url, tuple(headers.items()))
                     if not temp_result:
-                        return jsonify({'error': f'无法获取第 {p} 页数据'}), 500
+                        return jsonify({'error': tr("page_fetch", page=p)}), 500
                     
                     temp_next_id = temp_result.get('pagination', {}).get('next_id')
                     if temp_next_id:
                         pagination_cache[f"{cache_key}_{p}"] = temp_next_id
                     else:
-                        return jsonify({'error': f'第 {p} 页后没有更多数据'}), 404
+                        return jsonify({'error': tr("no_more", page=p)}), 404
                 
                 next_id = pagination_cache.get(f"{cache_key}_{page - 1}")
         
         url = url_builder.build_search_url(keyword=keyword, next_id=next_id)
         result = get_gallery_list_data(url, tuple(headers.items()))
-        if not result: return jsonify({'error': '无法获取搜索结果'}), 500
+        if not result: return jsonify({'error': tr("search_failed")}), 500
         
         current_next_id = result.get('pagination', {}).get('next_id')
         if current_next_id:
@@ -905,37 +905,38 @@ def search(text=None, page=None):
             'has_more': has_more,
             'results': results
         })
-    except Exception as e: logging.error(f"路由 /search 出错: {e}"); return jsonify({'error': f'服务器错误: {str(e)}'}), 500
+    except Exception as e: logging.error(f"路由 /search 出错: {e}"); return jsonify({'error': tr("server_error", detail=str(e))}), 500
 
 @app.route('/comic/<id>')
 def gallery_detail(id: str):
     try:
         gid, token = parse_id(id)
-        if not gid or not token: return jsonify({'error': '无效的 ID 格式，应为 gid_token'}), 400
+        if not gid or not token: return jsonify({'error': tr("invalid_id")}), 400
 
         api_url = public_url()
         
         headers, url_builder, default_width, default_quality = get_request_context()
         detail = get_gallery_detail_data(gid, token, tuple(headers.items()), url_builder)
-        if not detail: return jsonify({'error': '无法获取画廊详情'}), 500
+        if not detail: return jsonify({'error': tr("detail_failed")}), 500
         detail.update({'gid': gid, 'token': token})
         
         total_pages = detail.get('pages') or 0
         total_chapters = max(1, math.ceil(total_pages / VIRTUAL_CHAPTER_SIZE))
 
-        translate_tags = is_chinese_locale(parse_user_agent(request.headers.get('User-Agent', '')))
+        locale = request_locale()
+        translate_tags = locale != "en"
         result = {
             'item_id': f"{detail.get('gid')}_{detail.get('token')}",
             'name': detail.get('title'),
             'page_count': total_pages,
             'rate': detail.get('rating'),
             'cover': f"{api_url}/image/cover/{gid}_{token}/cover.jpg",
-            'tags': flatten_eh_tags(detail, translate=translate_tags),
+            'tags': flatten_eh_tags(detail, translate=translate_tags, traditional=locale == "zh-Hant"),
             'total_chapters': total_chapters
         }
         
         return jsonify(result)
-    except Exception as e: logging.error(f"路由 /comic 出错: {e}"); return jsonify({'error': f'服务器错误: {str(e)}'}), 500
+    except Exception as e: logging.error(f"路由 /comic 出错: {e}"); return jsonify({'error': tr("server_error", detail=str(e))}), 500
 
 @app.route('/photo/<id>')
 @app.route('/photo/<id>/')
@@ -946,25 +947,25 @@ def gallery_detail(id: str):
 def gallery_images(id: str, chapter: str = "1"):
     try:
         gid, token = parse_id(id)
-        if not gid or not token: return jsonify({'error': '无效的 ID 格式，应为 gid_token'}), 400
+        if not gid or not token: return jsonify({'error': tr("invalid_id")}), 400
         
         headers, url_builder, default_width, default_quality = get_request_context()
         chapter_num = int(chapter) if chapter and chapter.isdigit() else 1
         if chapter_num < 1:
-            return jsonify({'error': '章节编号必须从 1 开始'}), 400
+            return jsonify({'error': tr("chapter_start")}), 400
 
         detail = get_gallery_detail_data(gid, token, tuple(headers.items()), url_builder)
         total_pages = (detail.get('pages') or 0) if detail else 0
         total_chapters = max(1, math.ceil(total_pages / VIRTUAL_CHAPTER_SIZE))
         if chapter_num > total_chapters:
-            return jsonify({'error': '章节不存在'}), 404
+            return jsonify({'error': tr("chapter_missing")}), 404
 
         processed_images = get_virtual_chapter_images_data(gid, token, chapter_num, tuple(headers.items()), url_builder)
-        if processed_images is None: return jsonify({'error': '无法获取画廊图片列表'}), 500
+        if processed_images is None: return jsonify({'error': tr("images_failed")}), 500
         
         title = detail.get('title', '') if detail else ''
         if total_chapters > 1:
-            title = f"{title} - Part {chapter_num}"
+            title = f"{title} - {tr('part_label', number=chapter_num)}"
 
         api_url = public_url()
         token_hash = hashlib.sha256(json.dumps(processed_images, sort_keys=True, default=str).encode()).hexdigest()[:16]
@@ -976,19 +977,19 @@ def gallery_images(id: str, chapter: str = "1"):
         }
         
         return jsonify(result)
-    except Exception as e: logging.error(f"路由 /photo 出错: {e}"); return jsonify({'error': f'服务器内部错误: {str(e)}'}), 500
+    except Exception as e: logging.error(f"路由 /photo 出错: {e}"); return jsonify({'error': tr("server_error", detail=str(e))}), 500
 
 @app.get('/comic/<id>/cover')
 def gallery_cover(id: str):
     gid, token = parse_id(id)
-    if not gid or not token: raise ApiError(400, "无效的 ID 格式")
+    if not gid or not token: raise ApiError(400, tr("invalid_id_short"))
     def load():
         headers, url_builder, _, _ = get_request_context()
         detail = get_gallery_detail_data(gid, token, tuple(headers.items()), url_builder)
         thumb = detail.get('thumbnail') if detail else None
-        if not thumb: raise ApiError(404, "封面未找到")
+        if not thumb: raise ApiError(404, tr("cover_missing"))
         resp = requests.get(thumb, headers=dict(headers))
-        if resp.status_code != 200: raise ApiError(502, "封面下载失败")
+        if resp.status_code != 200: raise ApiError(502, tr("cover_download"))
         return resp.content
     return serve(["cover", gid, token], load, 400)
 
@@ -1004,15 +1005,15 @@ def stable_cover(id: str, filename: str):
 @app.get('/image/chapter/<id>/<int:chapter>/<content_hash>/<path:page>')
 def stable_chapter_page(id: str, chapter: int, content_hash: str, page: str):
     gid, token = parse_id(id)
-    if not gid or not token: raise ApiError(400, "无效的 ID 格式")
+    if not gid or not token: raise ApiError(400, tr("invalid_id_short"))
     match = re.match(r"^(\d+)", page or "")
-    if not match: raise ApiError(400, "无效页码")
+    if not match: raise ApiError(400, tr("invalid_page"))
     page_num = int(match.group(1))
     headers, url_builder, _, _ = get_request_context()
     items = get_virtual_chapter_images_data(gid, token, chapter, tuple(headers.items()), url_builder)
-    if not items: raise ApiError(404, "页面不存在")
-    if eh_items_token(items) != content_hash: raise ApiError(404, "图片内容版本已变更，请重新获取章节列表")
-    if not 1 <= page_num <= len(items): raise ApiError(404, "页面不存在")
+    if not items: raise ApiError(404, tr("page_missing"))
+    if eh_items_token(items) != content_hash: raise ApiError(404, tr("content_changed"))
+    if not 1 <= page_num <= len(items): raise ApiError(404, tr("page_missing"))
     def load():
         item = items[page_num - 1]
         page_url = item.get("page_url")
@@ -1021,12 +1022,12 @@ def stable_chapter_page(id: str, chapter: int, content_hash: str, page: str):
             if "url=" in img_route:
                 from urllib.parse import parse_qs, urlsplit
                 page_url = parse_qs(urlsplit(img_route).query).get("url", [""])[0]
-        if not page_url: raise ApiError(502, "图片地址缺失")
+        if not page_url: raise ApiError(502, tr("image_url_missing"))
         html = fetch_page_for_request(page_url, dict(headers))
         img_src = EhParser.parse_image_page(html) if html else None
-        if not img_src: raise ApiError(502, "图片解析失败")
+        if not img_src: raise ApiError(502, tr("image_parse"))
         resp = requests.get(img_src, headers=dict(headers))
-        if resp.status_code != 200: raise ApiError(502, "图片下载失败")
+        if resp.status_code != 200: raise ApiError(502, tr("image_download"))
         return resp.content
     return serve(["stable-page", gid, token, chapter, content_hash, page_num], load)
 
@@ -1035,14 +1036,14 @@ def stable_chapter_page(id: str, chapter: int, content_hash: str, page: str):
 @app.get('/photo/<id>/chapter/<int:chapter>/<path:page>')
 def gallery_chapter_page(id: str, chapter: int, page: str):
     gid, token = parse_id(id)
-    if not gid or not token: raise ApiError(400, "无效的 ID 格式")
+    if not gid or not token: raise ApiError(400, tr("invalid_id_short"))
     match = re.fullmatch(r"([1-9]\d*)(?:\.jpg)?", page)
-    if not match: raise ApiError(400, "无效页码")
+    if not match: raise ApiError(400, tr("invalid_page"))
     page_num = int(match[1])
     def load():
         headers, url_builder, _, _ = get_request_context()
         items = get_virtual_chapter_images_data(gid, token, chapter, tuple(headers.items()), url_builder)
-        if not items or page_num < 1 or page_num > len(items): raise ApiError(404, "页面不存在")
+        if not items or page_num < 1 or page_num > len(items): raise ApiError(404, tr("page_missing"))
         item = items[page_num - 1]
         page_url = item.get("page_url")
         if not page_url:
@@ -1050,12 +1051,12 @@ def gallery_chapter_page(id: str, chapter: int, page: str):
             if "url=" in img_route:
                 from urllib.parse import parse_qs, urlsplit
                 page_url = parse_qs(urlsplit(img_route).query).get("url", [""])[0]
-        if not page_url: raise ApiError(502, "图片地址缺失")
+        if not page_url: raise ApiError(502, tr("image_url_missing"))
         html = fetch_page_for_request(page_url, dict(headers))
         img_src = EhParser.parse_image_page(html) if html else None
-        if not img_src: raise ApiError(502, "图片解析失败")
+        if not img_src: raise ApiError(502, tr("image_parse"))
         resp = requests.get(img_src, headers=dict(headers))
-        if resp.status_code != 200: raise ApiError(502, "图片下载失败")
+        if resp.status_code != 200: raise ApiError(502, tr("image_download"))
         return resp.content
     return serve(["page", gid, token, chapter, page_num], load)
 
@@ -1086,7 +1087,7 @@ def config():
     )
 
 @app.errorhandler(404)
-def not_found(error): return jsonify({'error': '未找到请求的资源'}), 404
+def not_found(error): return jsonify({'error': tr("route_not_found")}), 404
 
 class SharedCursors:
     def get(self,key):
@@ -1106,15 +1107,15 @@ get_gallery_detail_data=memoize(600,key=lambda gid,token,headers,url_builder:[gi
 @memoize(300,key=lambda gid,token,page,headers,url_builder,start_index=0,limit=None:[gid,token,page,url_builder.domain,start_index,limit])
 def lazy_gallery_images(gid,token,page,headers,url_builder,start_index=0,limit=None):
     html=fetch_page_for_request(f"{url_builder.build_gallery_url(gid,token)}?p={page}",dict(headers))
-    if not html: raise ApiError(502,"预览页不可用")
+    if not html: raise ApiError(502,tr("preview_unavailable"))
     anchors=BeautifulSoup(html,"html.parser").select("#gdt a")
     previews=[]
     for anchor in anchors:
         page_url=anchor.get("href")
-        if not page_url: raise ApiError(502,"预览页缺失图片页地址")
+        if not page_url: raise ApiError(502,tr("preview_missing"))
         if page_url.startswith("/"): page_url=url_builder.base_url+page_url
         previews.append({"page_url":page_url})
-    if not previews: raise ApiError(502,"预览页解析失败")
+    if not previews: raise ApiError(502,tr("preview_parse"))
     selected=previews[start_index:start_index+limit] if limit is not None else previews[start_index:]
     return [{"index":start_index+i,"image_jpg":"/image/page?url="+quote(item["page_url"],safe="")} for i,item in enumerate(selected)]
 
@@ -1126,40 +1127,40 @@ def get_virtual_chapter_images_data(gid,token,chapter,headers,url_builder):
     result=_virtual_chapter(gid,token,chapter,headers,url_builder)
     detail=get_gallery_detail_data(gid,token,headers,url_builder)
     expected=min(VIRTUAL_CHAPTER_SIZE,max(0,(detail.get("pages") or 0)-(chapter-1)*VIRTUAL_CHAPTER_SIZE)) if detail else 0
-    if not result or len(result)!=expected: raise ApiError(502,"图片列表不完整，请重试")
+    if not result or len(result)!=expected: raise ApiError(502,tr("image_list_incomplete"))
     return result
 
 
 @app.get("/image/page")
 def lazy_image_page():
     page_url=request.args.get("url","")
-    if not re.fullmatch(r"https://(?:e-hentai|exhentai)\.org/s/[a-f0-9]+/\d+-\d+",page_url): raise ApiError(400,"无效图片页 URL")
+    if not re.fullmatch(r"https://(?:e-hentai|exhentai)\.org/s/[a-f0-9]+/\d+-\d+",page_url): raise ApiError(400,tr("invalid_image_page"))
     def load():
         headers,_,_,_=get_request_context()
         html=fetch_page_for_request(page_url,headers)
         url=EhParser.parse_image_page(html) if html else None
-        if not url: raise ApiError(502,"图片页解析失败")
+        if not url: raise ApiError(502,tr("image_parse"))
         response=requests.get(url,headers=headers)
-        if response.status_code!=200: raise ApiError(502,"图片下载失败")
+        if response.status_code!=200: raise ApiError(502,tr("image_download"))
         return response.content
     return serve(["page",page_url],load)
 
 
 def cached_proxy():
     url=request.args.get("url","")
-    if not url: raise ApiError(400,"缺少 url")
+    if not url: raise ApiError(400,tr("missing_url"))
     crop=None
     if "crop_x" in request.args:
         try: crop=tuple(int(request.args[name]) for name in ("crop_x","crop_y","crop_w","crop_h"))
-        except (ValueError,KeyError): raise ApiError(400,"无效裁剪参数")
+        except (ValueError,KeyError): raise ApiError(400,tr("invalid_crop"))
     def load():
         headers,_,_,_=get_request_context()
         response=requests.get(url,headers=headers)
-        if response.status_code!=200: raise ApiError(502,"图片下载失败")
+        if response.status_code!=200: raise ApiError(502,tr("image_download"))
         if not crop: return response.content
         with Image.open(io.BytesIO(response.content)) as image:
             x,y,w,h=crop
-            if min(x,y)<0 or min(w,h)<1 or x+w>image.width or y+h>image.height: raise ApiError(400,"无效裁剪范围")
+            if min(x,y)<0 or min(w,h)<1 or x+w>image.width or y+h>image.height: raise ApiError(400,tr("invalid_crop_range"))
             return image.crop((x,y,x+w,y+h))
     return serve(["proxy",url,crop],load,400)
 

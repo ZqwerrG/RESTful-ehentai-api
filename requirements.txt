@@ -3,5 +3,6 @@ requests
 beautifulsoup4
 Pillow>=12,<13
 cachetools
+zhconv>=1.4,<2
 gunicorn>=23,<26; sys_platform != 'win32'
 redis>=5,<7

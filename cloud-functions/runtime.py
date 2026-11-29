@@ -4,14 +4,16 @@ from collections import OrderedDict
 from functools import wraps
 import requests as network
 from flask import Flask, Response, g, has_request_context, jsonify, request
+from werkzeug.exceptions import HTTPException
 from PIL import Image
+from i18n import tr
 VERSION="indexed8-v3"
 class ApiError(Exception):
     def __init__(self,status,message,retry_after=2):
         super().__init__(message); self.status,self.message,self.retry_after=status,message,retry_after
 def budget():
     left=getattr(g,"deadline",time.monotonic()+16)-time.monotonic() if has_request_context() else 16
-    if left<=0: raise ApiError(503,"请求预算已耗尽")
+    if left<=0: raise ApiError(503,tr("budget"))
     return left
 def public_url():
     if os.environ.get("PUBLIC_URL"): return os.environ["PUBLIC_URL"].rstrip("/")
@@ -88,7 +90,7 @@ class Cache:
             with self.guard:
                 if key in self.leases and self.leases[key][1]>time.time(): return False
                 self.leases[key]=(owner,time.time()+90); return True
-        except Exception as e: raise ApiError(503,"共享协调不可用") from e
+        except Exception as e: raise ApiError(503,tr("coordination")) from e
     def release(self,key,owner):
         try:
             if self.redis: self.redis.eval("if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end return 0",1,"lease:"+key,owner)
@@ -104,7 +106,7 @@ class Cache:
             body=self.get(key)
             if body is not None: return body,True
             if self.claim(key,owner): break
-            if time.monotonic()-start>min(8,budget()): raise ApiError(503,"相同请求正在处理")
+            if time.monotonic()-start>min(8,budget()): raise ApiError(503,tr("inflight"))
             time.sleep(.04)
         try:
             body=self.get(key)
@@ -122,7 +124,7 @@ class Http:
             body=bytearray(); limit=int(os.environ.get("MAX_DOWNLOAD_BYTES",20971520))
             for chunk in response.iter_content(65536):
                 budget()
-                if len(body)+len(chunk)>limit: raise ApiError(413,"下载超过字节预算")
+                if len(body)+len(chunk)>limit: raise ApiError(413,tr("download_budget"))
                 body.extend(chunk)
             response._content,response._content_consumed=bytes(body),True
             return response
@@ -137,21 +139,21 @@ def _legacy_lvgl_major():
 def params(default=600):
     def number(name,alias,fallback,maximum):
         raw=request.args.get(name,request.args.get(alias,str(fallback)))
-        if not raw or not raw.isascii() or not raw.isdecimal() or not 1<=int(raw)<=maximum: raise ApiError(400,"无效 "+name)
+        if not raw or not raw.isascii() or not raw.isdecimal() or not 1<=int(raw)<=maximum: raise ApiError(400,tr("invalid_param",name=name))
         return int(raw)
     def flag(name):
         value=request.args.get(name,"0").lower()
-        if value not in ("0","false","no","off","1","true","yes","on"): raise ApiError(400,"无效格式参数")
+        if value not in ("0","false","no","off","1","true","yes","on"): raise ApiError(400,tr("invalid_flag"))
         return value in ("1","true","yes","on")
     lvgl,png=flag("ifLVGL"),flag("ifPNG")
     raw=request.args.get("lvgl")
     if raw is None: major=_legacy_lvgl_major()
     elif raw in ("8","9"): major=int(raw)
-    else: raise ApiError(400,"lvgl 必须为 8 或 9")
+    else: raise ApiError(400,tr("lvgl_invalid"))
     return number("width","w",default,2047),number("quality","q",50,100),("lvgl9" if major==9 else "lvgl") if lvgl else "png" if png else "jpeg"
 def process(image,options):
     width,quality,fmt=options; ow,oh=image.size; is_lvgl=fmt in ("lvgl","lvgl9")
-    if ow*oh>int(os.environ.get("MAX_IMAGE_PIXELS",32000000)): raise ApiError(413,"超过像素预算")
+    if ow*oh>int(os.environ.get("MAX_IMAGE_PIXELS",32000000)): raise ApiError(413,tr("pixel_budget"))
     with image.convert("RGBA") as rgba,Image.new("RGB",image.size,"white") as rgb:
         with rgba.getchannel("A") as alpha: rgb.paste(rgba,mask=alpha)
         cap=2047 if is_lvgl else int(os.environ.get("MAX_OUTPUT_HEIGHT","2047"))
@@ -171,19 +173,19 @@ def process(image,options):
                 with resized.quantize(colors=max(16,min(256,int(16+quality*2.4)))) as indexed: indexed.save(out,"PNG",compress_level=9)
             else: resized.save(out,"JPEG",quality=quality,optimize=True)
     body=out.getvalue()
-    if len(body)>int(os.environ.get("MAX_OUTPUT_BYTES",4194304)): raise ApiError(413,"成品超过响应预算")
+    if len(body)>int(os.environ.get("MAX_OUTPUT_BYTES",4194304)): raise ApiError(413,tr("output_budget"))
     return body,{"type":"application/octet-stream" if is_lvgl else {"jpeg":"image/jpeg","png":"image/png"}[fmt],"original":f"{ow}x{oh}","actual":f"{size[0]}x{size[1]}"}
 def serve(value,loader,default=600,ttl=86400):
     options=params(default); inferred=options[2] in ("lvgl","lvgl9") and "lvgl" not in request.args
     key=cache.key([VERSION,value,scope(),options])
     def generate():
-        if not cold.acquire(timeout=min(1,budget())): raise ApiError(503,"图片处理繁忙")
+        if not cold.acquire(timeout=min(1,budget())): raise ApiError(503,tr("image_busy"))
         owner,slot=uuid.uuid4().hex,None
         try:
             for i in range(int(os.environ.get("IMAGE_GLOBAL_CONCURRENCY","2"))):
                 candidate=cache.key(["slot",i])
                 if cache.claim(candidate,owner): slot=candidate; break
-            if slot is None: raise ApiError(503,"图片处理繁忙")
+            if slot is None: raise ApiError(503,tr("image_busy"))
             source=loader()
             with (Image.open(io.BytesIO(source)) if isinstance(source,bytes) else source) as image: body,info=process(image,options)
             header=json.dumps(info).encode(); return struct.pack("<I",len(header))+header+body
@@ -208,7 +210,7 @@ def memoize(ttl=300,key=None):
     return decorate
 def _flask(name): return Flask(name)
 def create_app(name):
-    app=_flask(name); app.json.ensure_ascii=False; Image.MAX_IMAGE_PIXELS=int(os.environ.get("MAX_IMAGE_PIXELS",32000000))
+    app=_flask(name); app.url_map.strict_slashes=False; app.json.ensure_ascii=False; Image.MAX_IMAGE_PIXELS=int(os.environ.get("MAX_IMAGE_PIXELS",32000000))
     original_wsgi=app.wsgi_app
     def path_fix(environ,start_response):
         for key in ("PATH_INFO","SCRIPT_NAME","QUERY_STRING"):
@@ -230,6 +232,10 @@ def create_app(name):
             response.set_data(json.dumps({"code":response.status_code,"message":data.get("message") or data.get("error") or "请求失败"},ensure_ascii=False).encode())
         if response.status_code in (429,503): response.headers.setdefault("Retry-After","2")
         return response
+    @app.errorhandler(HTTPException)
+    def http_error(e):
+        message=tr("route_not_found") if e.code==404 else tr("method_not_allowed") if e.code==405 else tr("http_error",status=e.code)
+        return jsonify(code=e.code,message=message),e.code
     @app.errorhandler(ApiError)
     def error(e): return jsonify(code=e.status,message=e.message),e.status,{"Retry-After":str(e.retry_after)}
     @app.get("/health/runtime")
@@ -237,5 +243,5 @@ def create_app(name):
     @app.errorhandler(Exception)
     def unexpected(e):
         status=getattr(e,"status",getattr(e,"code",502))
-        return jsonify(code=status,message="上游请求或解析失败"),status
+        return jsonify(code=status,message=tr("upstream_error")),status
     return app
